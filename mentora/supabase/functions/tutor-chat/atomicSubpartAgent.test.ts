@@ -5,7 +5,8 @@ import {
   evaluateSubpartAtomically,
   evaluateBookletAtomically,
   getOrExtractPageTranscript,
-  safeParseJsonObject
+  safeParseJsonObject,
+  normalizeCoord0To1000
 } from './atomicSubpartAgent.ts';
 
 let passed = 0, failed = 0;
@@ -448,6 +449,71 @@ async function main() {
   assert(
     wave2Prompts.length > 0 && wave2Prompts.every(p => p.includes('Scale factor = 3')),
     `Wave 2 FT evaluation received Wave 1 previousAnswerSnippet ("Scale factor = 3") in prompt (calls=${wave2Prompts.length}, subparts=${ftBookletOut.allSubparts.length})`
+  );
+
+  console.log('\n[9] Per-criterion exact tick placement, float normalization, and collision avoidance:');
+  assert(normalizeCoord0To1000(0.65) === 650, 'normalizeCoord0To1000 scales 0..1 float (0.65 -> 650)');
+  assert(normalizeCoord0To1000(420.4) === 420, 'normalizeCoord0To1000 rounds 0..1000 values');
+  assert(normalizeCoord0To1000(-5) === null && normalizeCoord0To1000(1200) === null && normalizeCoord0To1000(null) === null, 'normalizeCoord0To1000 rejects out-of-range/null');
+
+  const GEOM_SCHEME = `
+(c) [B1] d = 360 / 5 = 72
+(c) [B1] h = (6 - 2) * 180 / 6 = 120
+(c) [M1] d / h = 72 / 120
+(c) [A1] 3/5
+`;
+  const mockGeomChat = async () => ({
+    ok: true,
+    data: {
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            student_answer_detected: '3/5',
+            answer_line_y: 850,
+            verdicts: [
+              { criterion_index: 0, satisfied: true, evidence: 'd = 360/5 = 72°', evidence_x: 490, evidence_y: 660 },
+              { criterion_index: 1, satisfied: true, evidence: 'h = 120°', evidence_x: 0.72, evidence_y: 0.76 },
+              { criterion_index: 2, satisfied: true, evidence: '72/120', evidence_x: 520, evidence_y: 850 },
+              { criterion_index: 3, satisfied: true, evidence: '3/5', evidence_x: 525, evidence_y: 850 }
+            ],
+            teacher_correction_note: '',
+            constructive_correction: ''
+          })
+        }
+      }]
+    }
+  });
+  const geomSubpart = await evaluateSubpartAtomically(
+    {
+      questionNumber: '1',
+      partLabel: '(c)',
+      canonicalLabel: 'c',
+      marksAvailable: 4,
+      officialMarkScheme: GEOM_SCHEME,
+      canonicalPageIndex: 0,
+      pageImageUrl: 'data:image/jpeg;base64,MOCK_GEOM_IMG'
+    },
+    mockGeomChat
+  );
+  assert(geomSubpart.score === 4, `Geometry Q1(c) earned 4/4 (got ${geomSubpart.score})`);
+  assert(geomSubpart.marking_points[1]?.evidence_x === 720 && geomSubpart.marking_points[1]?.evidence_y === 760, 'Float 0..1 coordinates auto-normalized on marking_points');
+
+  const geomAnns = synthesizeBookletAnnotations([geomSubpart], ['page0.jpg'], 4, 4);
+  const geomTicks = geomAnns.filter(a => a.type === 'inline_tick');
+  assert(geomTicks.length === 4, `Expected 4 inline ticks for 4/4 subpart, got ${geomTicks.length}`);
+  const tickCentersY = geomTicks.map(t => Math.round((t.box_2d[0] + t.box_2d[2]) / 2));
+  const tickXs = geomTicks.map(t => t.box_2d[1]);
+  assert(
+    tickCentersY[0] === 660 && tickCentersY[1] === 760 && tickCentersY[2] === 850 && tickCentersY[3] === 850,
+    `Each tick lands on its exact working line Y [660, 760, 850, 850] (got [${tickCentersY.join(', ')}])`
+  );
+  assert(
+    Math.abs(tickXs[3] - tickXs[2]) >= 26,
+    `Same-line ticks (y=850) separated horizontally without collision (xs=[${tickXs[2]}, ${tickXs[3]}])`
+  );
+  assert(
+    geomTicks[0].comment.includes('[B1]') && geomTicks[0].comment.includes('d = 360/5 = 72°'),
+    `Tick comment identifies exact rubric mark code and student phrase (got "${geomTicks[0].comment}")`
   );
 
   console.log(`\n══════════════════════════════════════`);

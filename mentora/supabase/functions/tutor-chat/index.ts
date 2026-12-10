@@ -5,6 +5,8 @@ import { buildCriterionEvaluationPrompt, SubpartPerceptionDetails } from "./crit
 import { buildPerceptionPrompt, QuestionPerceptionResult, ObservedSubpartWork } from "./perceptionAgent.ts";
 import { fingerprintAndSortBooklet, BookletLayout, getSubpartKey, canonicalSubpartLabel } from "./pageFingerprinter.ts";
 import { evaluateBookletAtomically, synthesizeBookletAnnotations, extractQuestionSubparts, isMissingOrForeignSubpartNote } from "./atomicSubpartAgent.ts";
+import { localizeBookletTicks } from "./tickLocalizer.ts";
+import { TokenCostTracker } from "./tokenCostTracker.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -207,7 +209,8 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
 async function editImageWithSunburst(
   originalImageInput: string,
   editPrompt: string,
-  apiKey: string
+  apiKey: string,
+  costTracker?: TokenCostTracker
 ): Promise<string | null> {
   const model = Deno.env.get("IMAGE_EDIT_MODEL") || "gpt-image-2.5-sunburst";
   const responsesUrl = "https://api.openai.com/v1/responses";
@@ -233,7 +236,7 @@ async function editImageWithSunburst(
 
   try {
     const reqBody: any = {
-      model: "gpt-4.1",
+      model: "gpt-6-luna",
       instructions: "You are an automated visual exam marking agent. You must ALWAYS invoke the image_generation tool to edit the supplied student exam sheet photo by overlaying authentic red ballpoint teacher markings, ticks, crosses, margin marks, and constructive handwritten corrections directly onto the student sheet. Never respond with text only, and never apologize.",
       input: [
         {
@@ -310,6 +313,7 @@ async function editImageWithSunburst(
     if (imageOutputs.length > 0) {
       const b64 = imageOutputs[0].result;
       if (b64) {
+        costTracker?.recordImageEdit(reqBody.tools?.[0]?.size || "1024x1792", data.usage, "gpt-6-luna");
         return `data:image/png;base64,${b64}`;
       }
     }
@@ -421,7 +425,8 @@ Return ONLY raw JSON:
 async function executeChatCompletion(
   apiKey: string,
   modelCandidates: string[],
-  bodyPayload: any
+  bodyPayload: any,
+  costTracker?: TokenCostTracker
 ): Promise<{ ok: boolean; data: any; modelUsed: string; error?: string }> {
   const provider = providerConfig();
   // When the Caimex override is active, use the gateway's key/model; otherwise the
@@ -462,6 +467,7 @@ async function executeChatCompletion(
       if (resp.ok) {
         const data = await resp.json();
         console.log(`executeChatCompletion: success with model ${m}`);
+        costTracker?.recordChatUsage(data?.model || m, data?.usage);
         return { ok: true, data, modelUsed: m };
       } else {
         const errText = await resp.text();
@@ -773,7 +779,8 @@ async function groundEvaluatedMarks(
   modelCandidates: string[],
   imageUrl: string,
   evaluatedSubparts: any[],
-  qNum: string
+  qNum: string,
+  costTracker?: TokenCostTracker
 ): Promise<VisualGroundingResult | null> {
   if (!imageUrl || !evaluatedSubparts || evaluatedSubparts.length === 0) return null;
 
@@ -905,7 +912,7 @@ Return only JSON.`;
         }
       ],
       response_format: { type: "json_object" }
-    });
+    }, costTracker);
 
     if (res.ok && res.data?.choices?.[0]?.message?.content) {
       const cleanJson = res.data.choices[0].message.content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -1799,13 +1806,15 @@ serve(async (req) => {
         });
       }
 
+      const imgCostTracker = new TokenCostTracker();
       const editPrompt = buildSunburstEditPrompt(assessmentData, topic, totalScore, totalMax, targetPageIndex);
-      const editedUrl = await editImageWithSunburst(originalImage, editPrompt, openaiApiKey);
+      const editedUrl = await editImageWithSunburst(originalImage, editPrompt, openaiApiKey, imgCostTracker);
 
       if (editedUrl && !editedUrl.startsWith("ERROR:")) {
         return new Response(JSON.stringify({ 
           image_url: editedUrl,
-          page_index: targetPageIndex 
+          page_index: targetPageIndex,
+          cost_summary: imgCostTracker.getSummary()
         }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
@@ -1970,9 +1979,10 @@ ${ms}
         })
       );
 
-      const requestedModel = model_override || "gpt-4o";
-      const pass1Candidates = [requestedModel, "gpt-4o-mini", "gpt-4o"];
-      const pass2Candidates = [requestedModel, "gpt-4o", "gpt-4o-mini"];
+      const requestedModel = model_override || "gpt-6-luna";
+      const pass1Candidates = [requestedModel];
+      const pass2Candidates = [requestedModel];
+      const costTracker = new TokenCostTracker();
 
       let multiPageError: string | null = null;
       if (openaiApiKey && rawImages.length >= 1) {
@@ -1986,7 +1996,7 @@ ${ms}
               temperature: 0.0,
               seed: 42,
               response_format: { type: "json_object" }
-            });
+            }, costTracker);
           };
 
           // Prepare ChatCompletion caller for atomic subpart agents (temperature 0 by default, explicit seed forwarded for retries/consensus)
@@ -1996,7 +2006,7 @@ ${ms}
               temperature,
               seed,
               response_format: { type: "json_object" }
-            });
+            }, costTracker);
           };
 
           // Ensure officialPaperQuestions is not empty (fallback to detected questions if paper has no DB rows)
@@ -2013,9 +2023,13 @@ ${ms}
           // =========================================================================
           // PHASE 1 & 2: ISOLATED 1-PAGE VISION FINGERPRINTING & DETERMINISTIC REORDERING
           // =========================================================================
+          const questionsForFingerprinting = activeQuestions.map((q: any) => ({
+            ...q,
+            mark_scheme_snippet: q.id && solMap[q.id] ? String(solMap[q.id]).slice(0, 260) : ''
+          }));
           const layout = await fingerprintAndSortBooklet(
             rawImages,
-            activeQuestions,
+            questionsForFingerprinting,
             callFingerprintChat
           );
 
@@ -2052,6 +2066,15 @@ ${ms}
               : evalResult.questionEvaluations.reduce((s: number, q: any) => s + (Number(q.total_max_score ?? q.max_score ?? 0) || 10), 0);
             grandTotalScore = Math.min(grandTotalMax, grandTotalScore);
           }
+
+          // =========================================================================
+          // PHASE 4.5: DEDICATED COORDINATE-GRID TICK LOCALIZER (1 call per page)
+          // =========================================================================
+          await localizeBookletTicks(
+            evalResult.allSubparts,
+            canonicalImages,
+            callSubpartChat
+          );
 
           // =========================================================================
           // PHASE 5: DETERMINISTIC VISUAL ANNOTATION SYNTHESIZER
@@ -2125,7 +2148,7 @@ ${ms}
                       await new Promise((r) => setTimeout(r, pIdx * 350));
                     }
                     const editPrompt = buildSunburstEditPrompt(multiPageAssessment, topic, grandTotalScore, grandTotalMax, pIdx);
-                    const editedUrl = await editImageWithSunburst(imgUrl, editPrompt, openaiApiKey);
+                    const editedUrl = await editImageWithSunburst(imgUrl, editPrompt, openaiApiKey, costTracker);
                     if (editedUrl && !editedUrl.startsWith("ERROR:")) {
                       if (multiPageAssessment.pages && multiPageAssessment.pages[pIdx]) {
                         multiPageAssessment.pages[pIdx].marked_image_url = editedUrl;
@@ -2161,9 +2184,14 @@ ${ms}
               console.warn("Multi-page Sunburst generation failed:", bgErr);
             }
           }
+          const costSummary = costTracker.getSummary();
+          multiPageAssessment.cost_summary = costSummary;
+          console.log(`assess_attempt cost summary: $${costSummary.total_cost_usd.toFixed(6)} (${costSummary.total_input_tokens} in / ${costSummary.total_output_tokens} out across ${costSummary.api_calls} calls)`);
+
           return new Response(JSON.stringify({
             assessment: multiPageAssessment,
-            marked_image_url: multiPageAssessment.generated_marked_image_url || null
+            marked_image_url: multiPageAssessment.generated_marked_image_url || null,
+            cost_summary: costSummary
           }), {
             headers: { ...corsHeaders, "Content-Type": "application/json" },
           });
@@ -2293,7 +2321,7 @@ Return only JSON.`;
           messages,
           response_format: { type: "json_object" },
           temperature: 0.0
-        });
+        }, costTracker);
 
         if (!evalRes.ok) {
           console.error("OpenAI assessment error:", evalRes.error);
@@ -2391,7 +2419,8 @@ Return only JSON.`;
               pass1Candidates,
               singleImageUrl,
               assessment.subparts,
-              identifiedQNum
+              identifiedQNum,
+              costTracker
             );
             if (singlePageGrounding) {
               console.log(`Single-page: Pass 2 Grounding complete: detected ${singlePageGrounding.subpart_groundings.length} subparts and ${singlePageGrounding.diagram_regions.length} diagrams.`);
@@ -2410,7 +2439,7 @@ Return only JSON.`;
               const editPrompt = buildSunburstEditPrompt(assessment, topic, totalScore, totalMax);
               
               // Run Sunburst image generation with a strict 10s budget so the response is returned promptly
-              const editPromise = editImageWithSunburst(singleImageUrl, editPrompt, openaiApiKey);
+              const editPromise = editImageWithSunburst(singleImageUrl, editPrompt, openaiApiKey, costTracker);
               const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000));
               const editedUrl = await Promise.race([editPromise, timeoutPromise]);
               if (editedUrl && !editedUrl.startsWith("ERROR:")) {
@@ -2457,9 +2486,13 @@ Return only JSON.`;
             }
           ];
 
+          const singleCostSummary = costTracker.getSummary();
+          assessment.cost_summary = singleCostSummary;
+
           return new Response(JSON.stringify({
             assessment,
             marked_image_url: assessment.generated_marked_image_url || null,
+            cost_summary: singleCostSummary,
             multi_page_error: multiPageError || undefined
           }), {
             headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -2589,7 +2622,7 @@ TUTORING INSTRUCTIONS:
     }
 
     // Call OpenAI LLM to generate the direct conversational tutoring response
-    const chatCandidates = ["gpt-4o-mini", "gpt-4o"];
+    const chatCandidates = ["gpt-6-luna"];
     const chatRes = await executeChatCompletion(openaiApiKey, chatCandidates, {
       messages,
       temperature: 0.4
@@ -2629,4 +2662,4 @@ TUTORING INSTRUCTIONS:
       status: 500
     });
   }
-});
+}, { port: Number(Deno.env.get("PORT") || 8787) });

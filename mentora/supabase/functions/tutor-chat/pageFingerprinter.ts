@@ -94,10 +94,18 @@ export function getSubpartSortWeight(label: string): number {
  * Builds the isolated 1-page vision fingerprinting prompt.
  */
 export function buildPageFingerprintPrompt(
-  validQuestions: Array<{ question_number: string; marks?: number; topic?: string }>
+  validQuestions: Array<{ question_number: string; marks?: number; topic?: string; content_text?: string; mark_scheme_snippet?: string }>
 ): string {
   const qList = validQuestions && validQuestions.length > 0
-    ? validQuestions.map(q => `• Question ${q.question_number} [${q.marks || '?'} marks]${q.topic ? ` (${q.topic})` : ''}`).join('\n')
+    ? validQuestions.map(q => {
+        const snippetSource = [q.topic, q.content_text, q.mark_scheme_snippet]
+          .filter(Boolean)
+          .join(' | ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 180);
+        return `• Question ${q.question_number} [${q.marks || '?'} marks]${snippetSource ? ` — ${snippetSource}` : ''}`;
+      }).join('\n')
     : '• Question 1, Question 2, Question 3, Question 4, Question 5, Question 6, Question 7, Question 8, Question 9, Question 10';
 
   return `You are the Senior Chief Examiner's Document Classifier (Vision Indexer).
@@ -111,9 +119,10 @@ INSTRUCTIONS:
    - Identify the printed page number on the sheet if visible (e.g. at the top or bottom of the page).
 2. QUESTIONS DETECTED:
    - Identify all question numbers printed or handwritten by the student on this sheet (e.g. Question 1, 2, ..., 12, '12 (a)', 'Q4', etc.).
+   - CONTINUATION PAGES (CRITICAL!): If a page does NOT have a top-level question number written at the top (e.g. it starts directly with "(c)(i)", "(b)", "(d)", a table, or a graph), you MUST match its mathematical topic, table headers, graph axes, formulas, and subpart labels against the TARGET QUESTIONS descriptions above and ALWAYS include the matching question number in "detected_questions" AND on every subpart in "subparts"! NEVER leave "detected_questions" empty if handwritten work is visible on the page!
    - ONLY match questions from the TARGET QUESTIONS list above.
 3. SUBPARTS DETECTED:
-   - Identify every subpart printed or attempted on this sheet (e.g. (a), (b)(i), (b)(ii), (c), etc.).
+   - Identify every subpart printed or attempted on this sheet (e.g. (a), (b)(i), (b)(ii), (c)(i), (c)(ii), (d)(i), (d)(ii), etc.).
    - For each subpart, estimate the vertical coordinate (answer_line_y, between 0 and 1000) where the printed answer space or student's final response baseline is located.
    - Note whether candidate ink (handwriting, numbers, formulas, drawings) is present for this subpart (has_student_work: true/false).
    - If the student wrote a final answer on the answer line, capture a brief snippet in student_answer_snippet (e.g. "150", "0.025", "x = 5").
@@ -123,11 +132,11 @@ INSTRUCTIONS:
 OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
 {
   "printed_page_number": number | null,
-  "detected_questions": ["string (e.g. '1', '7', '8')"],
+  "detected_questions": ["string (e.g. '1', '4', '7', '8')"],
   "subparts": [
     {
       "question_number": "string",
-      "part_label": "string (e.g. '(a)', '(b)(i)', '(b)(ii)')",
+      "part_label": "string (e.g. '(a)', '(b)(i)', '(c)(i)', '(d)(ii)')",
       "answer_line_y": number,
       "has_student_work": boolean,
       "student_answer_snippet": "string"
@@ -144,7 +153,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
 export async function fingerprintSinglePage(
   imageUrl: string,
   rawPageIndex: number,
-  validQuestions: Array<{ question_number: string; marks?: number; topic?: string }>,
+  validQuestions: Array<{ question_number: string; marks?: number; topic?: string; content_text?: string; mark_scheme_snippet?: string }>,
   callChatCompletion: (messages: any[], temperature?: number) => Promise<any>
 ): Promise<PageFingerprint> {
   const prompt = buildPageFingerprintPrompt(validQuestions);
@@ -307,7 +316,7 @@ export function sortBookletPages(
  */
 export async function fingerprintAndSortBooklet(
   rawImages: string[],
-  officialPaperQuestions: Array<{ question_number: string; marks?: number; topic?: string }>,
+  officialPaperQuestions: Array<{ question_number: string; marks?: number; topic?: string; content_text?: string; mark_scheme_snippet?: string }>,
   callChatCompletion: (messages: any[], temperature?: number) => Promise<any>
 ): Promise<BookletLayout> {
   console.log(`[BookletSorter] Starting isolated 1-page fingerprinting for ${rawImages.length} pages in parallel...`);
@@ -318,6 +327,86 @@ export async function fingerprintAndSortBooklet(
       fingerprintSinglePage(img, idx, officialPaperQuestions, callChatCompletion)
     )
   );
+
+  // Orphan/Continuation Page Rescue:
+  // If any page came back with 0 detected questions (e.g. continuation sheet starting at "(c)(i)"
+  // with no top-level question number), run a dedicated rescue pass with full question descriptions
+  // so NO handwritten page is ever left abandoned & unmarked!
+  const orphanIndices = fingerprints
+    .map((fp, idx) => (fp.detected_questions.length === 0 ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  if (orphanIndices.length > 0 && officialPaperQuestions.length > 0) {
+    console.log(`[BookletSorter] Rescuing ${orphanIndices.length} unmatched continuation page(s): [${orphanIndices.join(', ')}]`);
+    const detailedQList = officialPaperQuestions.map((q) => {
+      const desc = [q.topic, q.content_text, q.mark_scheme_snippet]
+        .filter(Boolean)
+        .join(' | ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 320);
+      return `• Question ${q.question_number} [${q.marks || '?'} marks]: ${desc || 'See paper'}`;
+    }).join('\n');
+
+    await Promise.all(orphanIndices.map(async (idx) => {
+      const rescuePrompt = `You are rescuing an UNMATCHED CONTINUATION PAGE from a student's exam booklet.
+This page did NOT have a top-level question number at the top (for example, it may start at "(c)(i)", "(b)", "(d)", a table, or a graph).
+
+EXAM PAPER QUESTIONS:
+${detailedQList}
+
+TASK:
+1. Carefully read the handwriting, subpart labels, table headings, graph axes, or equations on the attached page.
+2. Match this page to the EXACT Question number from the EXAM PAPER QUESTIONS list above!
+3. List every subpart visible on this page with its matched "question_number", "part_label", "answer_line_y" (0-1000), and "has_student_work": true.
+
+OUTPUT STRICTLY VALID JSON:
+{
+  "detected_questions": ["string"],
+  "subparts": [
+    { "question_number": "string", "part_label": "string", "answer_line_y": number, "has_student_work": true, "student_answer_snippet": "string" }
+  ],
+  "is_continuation": true,
+  "summary": "string"
+}`;
+      try {
+        const res = await callChatCompletion(
+          [
+            { role: "system", content: "You match continuation exam pages to their exact question number using content and subpart clues. Output strictly valid JSON." },
+            { role: "user", content: [{ type: "text", text: rescuePrompt }, { type: "image_url", image_url: { url: rawImages[idx], detail: "high" } }] }
+          ],
+          0.0
+        );
+        const rawText = String(res?.data?.choices?.[0]?.message?.content || '')
+          .replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+        const parsed = JSON.parse(rawText);
+        const rescuedQs: string[] = Array.isArray(parsed.detected_questions)
+          ? parsed.detected_questions.map((q: any) => String(q).replace(/^Q(?:uestion)?\s*/i, '').trim()).filter(Boolean)
+          : [];
+        if (rescuedQs.length > 0) {
+          const rescuedSubs = Array.isArray(parsed.subparts)
+            ? parsed.subparts.map((sp: any) => ({
+                question_number: String(sp.question_number || rescuedQs[0]).replace(/^Q(?:uestion)?\s*/i, '').trim(),
+                part_label: String(sp.part_label || '(a)').trim(),
+                answer_line_y: typeof sp.answer_line_y === 'number' && sp.answer_line_y >= 20 && sp.answer_line_y <= 980 ? Math.round(sp.answer_line_y) : 500,
+                has_student_work: sp.has_student_work !== false,
+                student_answer_snippet: String(sp.student_answer_snippet || '').trim()
+              }))
+            : [];
+          fingerprints[idx] = {
+            ...fingerprints[idx],
+            detected_questions: rescuedQs,
+            subparts: rescuedSubs.length > 0 ? rescuedSubs : fingerprints[idx].subparts,
+            is_continuation: true,
+            summary: String(parsed.summary || fingerprints[idx].summary)
+          };
+          console.log(`[BookletSorter] Rescued raw page ${idx} -> Q${rescuedQs.join(', ')} (${rescuedSubs.length} subparts).`);
+        }
+      } catch (err) {
+        console.warn(`[BookletSorter] Orphan rescue failed for raw page ${idx}:`, err);
+      }
+    }));
+  }
 
   console.log(`[BookletSorter] Completed isolated fingerprinting in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 

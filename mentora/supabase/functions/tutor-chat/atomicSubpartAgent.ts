@@ -132,6 +132,7 @@ export interface AtomicSubpartInput {
   previousAnswerSnippet?: string;
   questionHasVisualSubpart?: boolean;
   topic?: string;
+  fastBookletMode?: boolean;
 }
 
 const pageTranscriptCache = new Map<string, string>();
@@ -220,14 +221,36 @@ export interface AtomicSubpartOutput {
     criterion: string;
     is_earned: boolean;
     mark_code: string;
+    mark_value?: number;
     student_phrase?: string;
     flawed_phrase?: string;
+    evidence_x?: number;
+    evidence_y?: number;
+    tick_points?: Array<{ x: number; y: number; label?: string }>;
     box_2d?: [number, number, number, number];
   }>;
   overlap_capped?: number;
   focused_agent: true;
   rubric_engine: boolean;
-  verdicts?: Array<{ criterion_index: number; satisfied: boolean; evidence: string }>;
+  verdicts?: Array<{
+    criterion_index: number;
+    satisfied: boolean;
+    evidence: string;
+    evidence_x?: number | null;
+    evidence_y?: number | null;
+    tick_points?: Array<{ x: number; y: number; label?: string }>;
+  }>;
+}
+
+/**
+ * Normalizes a coordinate that may be in 0..1000 scale OR 0..1 float scale into an integer 0..1000.
+ * Returns null if the input is missing, non-numeric, negative, or out of range.
+ */
+export function normalizeCoord0To1000(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return null;
+  if (val > 0 && val <= 1) return Math.round(val * 1000);
+  if (val > 1000) return null;
+  return Math.round(val);
 }
 
 /**
@@ -463,8 +486,13 @@ CRITICAL RULES FOR ATOMIC SUBPART MARKING:
    - Do NOT reuse the exact same claim or phrase across multiple overlapping criteria. However, if a compound sentence genuinely packs two distinct facts/points (e.g. two Biology steps or two History events in one sentence), BOTH may be credited provided you quote ONLY the specific minimal clause or phrase matching each criterion.
    - For each criterion (by index 0..N-1): if satisfied, quote ONLY the exact minimal clause, phrase, or expression proving that specific criterion (NOT the entire surrounding sentence); if not satisfied, "evidence" MUST be "".
    - Keep JSON valid: prefer Unicode math symbols (×, ÷, →, °, ≤, ≥, π, √) or properly double-escaped backslashes inside JSON strings.
-5. ANSWER LINE COORDINATE & STUDENT DETECTED ANSWER:
-   - "answer_line_y": estimate the 0-1000 vertical coordinate where the printed answer line or student's final answer sits on the page.
+5. EXACT PER-CRITERION MARKING-POINT COORDINATES & ANSWER LINE:
+   - For EVERY satisfied criterion ("satisfied": true), locate the EXACT handwritten line on the attached page image where that specific marking point is earned:
+     * "evidence_y": integer 0-1000 vertical center of the SPECIFIC handwritten line containing the equation, step, value, or phrase that proves THIS criterion. Do NOT copy "answer_line_y" to every criterion! If a 3-mark calculation earns Method 1 on line y=200, Method 2 on line y=290, and Final Answer on line y=380, report 200, 290, and 380 respectively.
+     * "evidence_x": integer 0-1000 horizontal position immediately to the RIGHT of the end of that specific handwritten equation/phrase (typically 200-780, keeping clear of the right margin at 860).
+     * MULTI-MARK COMPOUND CRITERIA (worth 2, 3, 4+ marks such as [3], [4], M2, B2, B3): you MUST ALSO include "tick_points": an array with ONE { "x": number, "y": number, "label": "string" } entry for EACH mark earned, placed directly beside each distinct handwritten working line (e.g. for a [3] calculation, entry 1 beside step 1, entry 2 beside step 2, entry 3 beside the final answer — NOT all on the same line!).
+   - For unsatisfied criteria ("satisfied": false), set "evidence_x": null and "evidence_y": null.
+   - "answer_line_y": integer 0-1000 vertical coordinate where the student's final answer line for this subpart sits on the page (used for the right-margin score badge).
    - "student_answer_detected": transcribe the student's final answer or conclusion.
    - "teacher_correction_note": concise 1-sentence note if marks were lost (EMPTY string if full marks earned).
    - "constructive_correction": concise explanation of what the student should have done to earn full marks.
@@ -478,7 +506,10 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
     {
       "criterion_index": number,
       "satisfied": boolean,
-      "evidence": "string"
+      "evidence": "string",
+      "evidence_x": number | null,
+      "evidence_y": number | null,
+      "tick_points": [{ "x": number, "y": number, "label": "string" }]
     }
   ],
   "teacher_correction_note": "string (empty if full marks)",
@@ -543,10 +574,10 @@ export async function evaluateSubpartAtomically(
 MARKS AVAILABLE: ${marksAvailable}
 ${transcriptSnippet}
 INSTRUCTIONS:
-1. Examine the candidate's response in the answer space AND in the margins/scratch workspace for this part on the attached page image.
+1. Examine ONLY the candidate's response specifically labeled for Question ${questionNumber} Part (${partLabel}) on the attached page image (NEVER copy or grade work from a different subpart such as (c)(ii) when evaluating (c)(i)!).
 2. Grade under standard examination marking principles for ${marksAvailable} marks.
 3. Identify candidate ink only (ignore pre-printed text/diagrams).
-4. Provide score (0 to ${marksAvailable}), list marks awarded and deductions, and locate the vertical answer_line_y (0-1000).
+4. Provide score (0 to ${marksAvailable}), list marks awarded and deductions, locate the vertical answer_line_y (0-1000) of the final answer, AND for each earned mark include an entry in "marking_points" with the exact (evidence_x, evidence_y) in 0-1000 coordinates right beside the specific handwritten line where that mark was earned.
 
 OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π √ or escape backslashes as \\\\):
 {
@@ -554,6 +585,14 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
   "student_answer_detected": "string",
   "marks_awarded": ["string"],
   "deductions": ["string"],
+  "marking_points": [
+    {
+      "criterion": "string",
+      "student_phrase": "string",
+      "evidence_x": number,
+      "evidence_y": number
+    }
+  ],
   "answer_line_y": number,
   "teacher_correction_note": "string (empty if full marks)",
   "constructive_correction": "string"
@@ -645,18 +684,24 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
         !/^(?:none|blank|n\/a|unattempted|not\s+answered|not\s+attempted|no\s+answer|no\s+work)$/i.test(detectedAnswerStr);
 
       // Consensus stabilization:
-      // Run independent verification on menu/level/multi-criterion/multi-mark subparts, visual subparts,
-      // audit-flagged verdicts, and any attempted 1-mark subpart (closing single-pass blind spots).
+      // On large multi-page booklets (fastBookletMode), run Pass 2 consensus selectively on
+      // audit-flagged, visual, menu, or level-based subparts so 12-page booklets stay well
+      // under Supabase's 150s Edge Function wall-clock timeout (preventing HTTP 546).
       const needsConsensus =
         hasStructuredCriteria &&
         Array.isArray(parsed.verdicts) &&
-        (rubric.schemeType === 'menu' ||
-          rubric.schemeType === 'levels' ||
-          rubric.criteria.length >= 2 ||
-          marksAvailable >= 2 ||
-          requiresVisualVerification ||
-          hasAttemptedWork ||
-          hasAuditFlag);
+        (input.fastBookletMode
+          ? (rubric.schemeType === 'menu' ||
+              rubric.schemeType === 'levels' ||
+              requiresVisualVerification ||
+              hasAuditFlag)
+          : (rubric.schemeType === 'menu' ||
+              rubric.schemeType === 'levels' ||
+              rubric.criteria.length >= 2 ||
+              marksAvailable >= 2 ||
+              requiresVisualVerification ||
+              hasAttemptedWork ||
+              hasAuditFlag));
 
       if (needsConsensus) {
         const useTextVerifier =
@@ -692,14 +737,24 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
 
         if (parsed2 && Array.isArray(parsed2.verdicts)) {
           sanitizePassVerdicts(parsed2.verdicts);
-          const map1 = new Map<number, { satisfied: boolean; evidence: string }>();
-          const map2 = new Map<number, { satisfied: boolean; evidence: string }>();
-          parsed.verdicts.forEach((v: any) =>
-            map1.set(Number(v.criterion_index), { satisfied: v.satisfied === true && Boolean(String(v.evidence || '').trim()), evidence: String(v.evidence || '').trim() })
-          );
-          parsed2.verdicts.forEach((v: any) =>
-            map2.set(Number(v.criterion_index), { satisfied: v.satisfied === true && Boolean(String(v.evidence || '').trim()), evidence: String(v.evidence || '').trim() })
-          );
+          type VerdictSnap = {
+            satisfied: boolean;
+            evidence: string;
+            evidence_x?: number | null;
+            evidence_y?: number | null;
+            tick_points?: any[];
+          };
+          const toSnap = (v: any): VerdictSnap => ({
+            satisfied: v.satisfied === true && Boolean(String(v.evidence || '').trim()),
+            evidence: String(v.evidence || '').trim(),
+            evidence_x: v.evidence_x ?? null,
+            evidence_y: v.evidence_y ?? null,
+            tick_points: Array.isArray(v.tick_points) ? v.tick_points : undefined
+          });
+          const map1 = new Map<number, VerdictSnap>();
+          const map2 = new Map<number, VerdictSnap>();
+          parsed.verdicts.forEach((v: any) => map1.set(Number(v.criterion_index), toSnap(v)));
+          parsed2.verdicts.forEach((v: any) => map2.set(Number(v.criterion_index), toSnap(v)));
 
           const hasDisagreement = rubric.criteria.some((c: RubricCriterion) => {
             const v1 = map1.get(c.index)?.satisfied ?? false;
@@ -720,12 +775,10 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
               isValidSubpartPayload
             );
             const parsed3 = pass3.parsed;
-            const map3 = new Map<number, { satisfied: boolean; evidence: string }>();
+            const map3 = new Map<number, VerdictSnap>();
             if (parsed3 && Array.isArray(parsed3.verdicts)) {
               sanitizePassVerdicts(parsed3.verdicts);
-              parsed3.verdicts.forEach((v: any) =>
-                map3.set(Number(v.criterion_index), { satisfied: v.satisfied === true && Boolean(String(v.evidence || '').trim()), evidence: String(v.evidence || '').trim() })
-              );
+              parsed3.verdicts.forEach((v: any) => map3.set(Number(v.criterion_index), toSnap(v)));
 
               parsed.verdicts = rubric.criteria.map((c: RubricCriterion) => {
                 const a = map1.get(c.index);
@@ -733,13 +786,21 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
                 const d = map3.get(c.index);
                 const votesTrue = (a?.satisfied ? 1 : 0) + (b?.satisfied ? 1 : 0) + (d?.satisfied ? 1 : 0);
                 const majority = votesTrue >= 2;
-                const winningEvidence = majority
-                  ? ([a, b, d].find(x => x?.satisfied && x.evidence)?.evidence || '')
-                  : '';
+                const winning = majority ? [a, b, d].find(x => x?.satisfied && x.evidence) : undefined;
+                // Prefer Pass 1 visual coordinates (Pass 1 always sees the high-res image), falling back to Pass 2/3
+                const coordSource = majority
+                  ? ([a, b, d].find(x => x?.satisfied && x.evidence_x != null && x.evidence_y != null) || winning)
+                  : undefined;
+                const tickPointsSource = majority
+                  ? [a, b, d].find(x => x?.satisfied && Array.isArray(x.tick_points) && x.tick_points.length > 0)?.tick_points
+                  : undefined;
                 return {
                   criterion_index: c.index,
                   satisfied: majority,
-                  evidence: winningEvidence
+                  evidence: winning?.evidence || '',
+                  evidence_x: coordSource?.evidence_x ?? null,
+                  evidence_y: coordSource?.evidence_y ?? null,
+                  ...(tickPointsSource ? { tick_points: tickPointsSource } : {})
                 };
               });
             }
@@ -753,8 +814,9 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
       let markingPoints: any[] = [];
       let overlapCapped = 0;
 
-      const detectedY = typeof parsed.answer_line_y === 'number' && parsed.answer_line_y >= 20 && parsed.answer_line_y <= 980
-        ? Math.round(parsed.answer_line_y)
+      const normAnswerY = normalizeCoord0To1000(parsed.answer_line_y);
+      const detectedY = normAnswerY !== null && normAnswerY >= 20 && normAnswerY <= 980
+        ? normAnswerY
         : (defaultAnswerLineY || 500);
 
       if (hasStructuredCriteria && Array.isArray(parsed.verdicts)) {
@@ -774,19 +836,53 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
         const dupCollapsedSet = new Set(scoring.duplicateEvidenceIndices || []);
         const contradictedSet = new Set(scoring.contradictedIndices || []);
 
-        // Build point-by-point marking records
+        // Build point-by-point marking records (including per-criterion evidence coordinates)
         rubric.criteria.forEach((crit: RubricCriterion) => {
           const v = parsed.verdicts.find((x: any) => Number(x.criterion_index) === crit.index);
           const isSatisfied = v?.satisfied === true && Boolean(v?.evidence?.trim()) && !dupCollapsedSet.has(crit.index) && !contradictedSet.has(crit.index);
           const isWaived = scoring.waivedFallbacks.includes(crit.index) || dupCollapsedSet.has(crit.index);
+
+          const evX = isSatisfied ? normalizeCoord0To1000(v?.evidence_x) : null;
+          const evY = isSatisfied ? normalizeCoord0To1000(v?.evidence_y) : null;
+          const clampedX = evX !== null ? Math.min(Math.max(evX, 120), 785) : null;
+          const clampedY = evY !== null ? Math.min(Math.max(evY, 30), 860) : null;
+
+          const normTickPoints: Array<{ x: number; y: number; label?: string }> = [];
+          if (isSatisfied && Array.isArray(v?.tick_points)) {
+            for (const tp of v.tick_points) {
+              const tx = normalizeCoord0To1000(tp?.x);
+              const ty = normalizeCoord0To1000(tp?.y);
+              if (tx !== null && ty !== null) {
+                normTickPoints.push({
+                  x: Math.min(Math.max(tx, 120), 785),
+                  y: Math.min(Math.max(ty, 30), 860),
+                  ...(tp?.label ? { label: String(tp.label).trim() } : {})
+                });
+              }
+            }
+          }
 
           markingPoints.push({
             point_number: crit.index + 1,
             criterion: crit.text,
             is_earned: isSatisfied,
             mark_code: crit.code,
+            mark_value: Math.max(1, Number(crit.value) || 1),
             student_phrase: isSatisfied ? String(v?.evidence || '') : undefined,
-            flawed_phrase: !isSatisfied && !isWaived ? String(v?.evidence || '') : undefined
+            flawed_phrase: !isSatisfied && !isWaived ? String(v?.evidence || '') : undefined,
+            ...(normTickPoints.length > 0 ? { tick_points: normTickPoints } : {}),
+            ...(clampedX !== null && clampedY !== null
+              ? {
+                  evidence_x: clampedX,
+                  evidence_y: clampedY,
+                  box_2d: [
+                    Math.max(clampedY - 14, 25),
+                    clampedX,
+                    Math.min(clampedY + 14, 875),
+                    Math.min(clampedX + 22, 807)
+                  ] as [number, number, number, number]
+                }
+              : {})
           });
 
           if (isSatisfied) {
@@ -801,6 +897,34 @@ OUTPUT STRICTLY VALID JSON (prefer Unicode math symbols × ÷ → ° ≤ ≥ π 
         finalScore = Math.max(0, Math.min(isNaN(rawScore) ? 0 : rawScore, marksAvailable));
         marksAwarded = Array.isArray(parsed.marks_awarded) ? parsed.marks_awarded : [];
         deductions = Array.isArray(parsed.deductions) ? parsed.deductions : [];
+        if (Array.isArray(parsed.marking_points)) {
+          parsed.marking_points.forEach((mp: any, idx: number) => {
+            const evX = normalizeCoord0To1000(mp?.evidence_x);
+            const evY = normalizeCoord0To1000(mp?.evidence_y);
+            const clampedX = evX !== null ? Math.min(Math.max(evX, 120), 785) : null;
+            const clampedY = evY !== null ? Math.min(Math.max(evY, 30), 860) : null;
+            markingPoints.push({
+              point_number: idx + 1,
+              criterion: String(mp?.criterion || marksAwarded[idx] || `Mark ${idx + 1}`),
+              is_earned: true,
+              mark_code: '✓',
+              mark_value: 1,
+              student_phrase: mp?.student_phrase ? String(mp.student_phrase) : undefined,
+              ...(clampedX !== null && clampedY !== null
+                ? {
+                    evidence_x: clampedX,
+                    evidence_y: clampedY,
+                    box_2d: [
+                      Math.max(clampedY - 14, 25),
+                      clampedX,
+                      Math.min(clampedY + 14, 875),
+                      Math.min(clampedX + 22, 807)
+                    ] as [number, number, number, number]
+                  }
+                : {})
+            });
+          });
+        }
       }
 
       // Teacher correction note: empty on full marks to keep student script uncluttered!
@@ -913,6 +1037,191 @@ export async function runWithConcurrencyLimit<T, R>(
 
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
   await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Evaluates ALL subparts located on a single canonical page in ONE vision LLM call
+ * (instead of 1-2 calls per subpart), while still scoring every structured subpart
+ * deterministically through `computeSubpartScore()`.
+ * Any subpart missing or malformed in the batched response falls back to `evaluateSubpartAtomically`.
+ */
+async function evaluatePageSubpartsBatched(
+  pageImageUrl: string,
+  pageTasks: Array<{ taskIdx: number; input: AtomicSubpartInput }>,
+  callChatCompletion: (messages: any[], temperature?: number, seed?: number) => Promise<any>
+): Promise<Map<number, AtomicSubpartOutput>> {
+  const results = new Map<number, AtomicSubpartOutput>();
+  if (pageTasks.length === 0) return results;
+
+  const prepared = pageTasks.map((pt, localIdx) => {
+    const rubric = pt.input.officialMarkScheme
+      ? parseRubric(pt.input.canonicalLabel, pt.input.officialMarkScheme)
+      : ({ subpart: pt.input.canonicalLabel, criteria: [], schemeType: 'points', printedMax: pt.input.marksAvailable, overlapGroups: 0 } as ParsedRubric);
+    return { ...pt, localIdx, rubric, hasStructured: rubric.criteria.length > 0 };
+  });
+
+  const subpartsBlock = prepared.map((p) => {
+    const header = `--- SUBPART task_id=${p.localIdx}: Question ${p.input.questionNumber} Part ${p.input.partLabel} [${p.input.marksAvailable} marks] ---`;
+    if (p.hasStructured) {
+      const critLines = p.rubric.criteria.map((c: RubricCriterion) =>
+        `  [${c.index}] (${c.code}, ${c.value}m) ${c.text}${c.guidance ? ` — ${c.guidance}` : ''}`
+      ).join('\n');
+      return `${header}\nRUBRIC CRITERIA (return a verdict for EVERY criterion_index 0..${p.rubric.criteria.length - 1}):\n${critLines}`;
+    }
+    return `${header}\nUNSTRUCTURED (no rubric rows): grade strictly out of ${p.input.marksAvailable} marks and return "score", "marks_awarded", "deductions".`;
+  }).join('\n\n');
+
+  const prompt = `You are the Senior Chief Examiner evaluating ALL ${prepared.length} subparts visible on this SINGLE student exam page.
+
+SUBPARTS TO EVALUATE ON THIS PAGE:
+${subpartsBlock}
+
+STRICT MARKING RULES:
+1. Evaluate EACH subpart strictly against ONLY the student's handwritten work labeled for THAT specific subpart (NEVER grade work from another subpart!).
+2. For subparts WITH RUBRIC CRITERIA:
+   - Check EVERY criterion_index (0..N-1) independently.
+   - Mark "satisfied": true ONLY if the student explicitly wrote/demonstrated that exact step, value, or graph feature (respecting "oe" equivalents and "FT" follow-through from earlier subparts on this page).
+   - Quote ONLY the minimal exact handwritten expression/phrase proving that criterion in "evidence" (or "" if unsatisfied).
+3. For UNSTRUCTURED subparts (no rubric rows): return numeric "score" (0..marksAvailable), "marks_awarded", and "deductions".
+4. For EVERY subpart, return:
+   - "answer_line_y": 0-1000 vertical coordinate of that subpart's final answer line on this page.
+   - "student_answer_detected": exact final answer written by the student (or "" if blank/unattempted).
+   - "teacher_correction_note": concise 1-sentence correction if marks were lost ("" if full marks earned).
+   - "constructive_correction": brief guidance on what to write for full marks ("" if full marks earned).
+5. Use Unicode math symbols (×, ÷, →, °, ≤, ≥, π, √) or properly double-escaped backslashes so JSON stays 100% valid.
+
+OUTPUT STRICTLY VALID JSON:
+{
+  "subparts": [
+    {
+      "task_id": number,
+      "student_answer_detected": "string",
+      "answer_line_y": number,
+      "verdicts": [{ "criterion_index": number, "satisfied": boolean, "evidence": "string" }],
+      "score": number,
+      "marks_awarded": ["string"],
+      "deductions": ["string"],
+      "teacher_correction_note": "string",
+      "constructive_correction": "string"
+    }
+  ]
+}`;
+
+  const pass = await invokeJsonChat(
+    callChatCompletion,
+    [
+      { role: "system", content: "You are the Senior Chief Examiner grading all subparts on one page in a single strict JSON response." },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: prompt },
+          { type: "image_url", image_url: { url: pageImageUrl, detail: "high" } }
+        ]
+      }
+    ],
+    42,
+    2,
+    (obj) => Boolean(obj && Array.isArray(obj.subparts) && obj.subparts.length > 0)
+  );
+
+  const returnedMap = new Map<number, any>();
+  if (pass.parsed && Array.isArray(pass.parsed.subparts)) {
+    for (const sp of pass.parsed.subparts) {
+      const tid = Number(sp?.task_id);
+      if (Number.isFinite(tid)) returnedMap.set(tid, sp);
+    }
+  }
+
+  for (const p of prepared) {
+    const raw = returnedMap.get(p.localIdx);
+    const validRaw = raw && (p.hasStructured ? Array.isArray(raw.verdicts) : typeof raw.score === 'number');
+    if (!validRaw) {
+      const fallbackOut = await evaluateSubpartAtomically(p.input, callChatCompletion);
+      results.set(p.taskIdx, fallbackOut);
+      continue;
+    }
+
+    const normY = normalizeCoord0To1000(raw.answer_line_y);
+    const detectedY = normY !== null && normY >= 20 && normY <= 980
+      ? normY
+      : (p.input.defaultAnswerLineY || 500);
+
+    let finalScore = 0;
+    let overlapCapped = 0;
+    let marksAwarded: string[] = [];
+    let deductions: string[] = [];
+    const markingPoints: AtomicSubpartOutput['marking_points'] = [];
+
+    if (p.hasStructured && Array.isArray(raw.verdicts)) {
+      const scoring = computeSubpartScore(
+        p.rubric,
+        raw.verdicts.map((v: any) => ({
+          criterionIndex: Number(v.criterion_index),
+          satisfied: v.satisfied === true,
+          evidence: String(v.evidence || '')
+        })),
+        p.input.marksAvailable
+      );
+      finalScore = scoring.score;
+      overlapCapped = scoring.cappedByOverlap;
+      const dupSet = new Set(scoring.duplicateEvidenceIndices || []);
+      const contraSet = new Set(scoring.contradictedIndices || []);
+
+      p.rubric.criteria.forEach((crit: RubricCriterion) => {
+        const v = raw.verdicts.find((x: any) => Number(x.criterion_index) === crit.index);
+        const isSat = v?.satisfied === true && Boolean(String(v?.evidence || '').trim()) && !dupSet.has(crit.index) && !contraSet.has(crit.index);
+        const isWaived = scoring.waivedFallbacks.includes(crit.index) || dupSet.has(crit.index);
+        markingPoints.push({
+          point_number: crit.index + 1,
+          criterion: crit.text,
+          is_earned: isSat,
+          mark_code: crit.code,
+          mark_value: Math.max(1, Number(crit.value) || 1),
+          student_phrase: isSat ? String(v?.evidence || '') : undefined,
+          flawed_phrase: !isSat && !isWaived ? String(v?.evidence || '') : undefined
+        });
+        if (isSat) {
+          marksAwarded.push(`[${crit.code}] ${crit.text}${v?.evidence ? ` (${v.evidence})` : ''}`);
+        } else if (!isWaived && !crit.isLevel) {
+          deductions.push(`[${crit.code}] ${crit.text}`);
+        }
+      });
+    } else {
+      const rawScore = Number(raw.score);
+      finalScore = Math.max(0, Math.min(isNaN(rawScore) ? 0 : rawScore, p.input.marksAvailable));
+      marksAwarded = Array.isArray(raw.marks_awarded) ? raw.marks_awarded.map(String) : [];
+      deductions = Array.isArray(raw.deductions) ? raw.deductions.map(String) : [];
+    }
+
+    let teacherNote = "";
+    if (finalScore < p.input.marksAvailable) {
+      teacherNote = String(raw.teacher_correction_note || '').trim() ||
+        (deductions.length > 0 ? deductions[0] : `Lost ${p.input.marksAvailable - finalScore} mark(s) on Part ${p.input.partLabel}.`);
+    }
+
+    results.set(p.taskIdx, {
+      question_number: p.input.questionNumber,
+      part_label: p.input.partLabel,
+      canonical_label: p.input.canonicalLabel,
+      score: finalScore,
+      max_score: p.input.marksAvailable,
+      line_y: detectedY,
+      page_index: p.input.canonicalPageIndex,
+      student_answer_detected: String(raw.student_answer_detected || '').trim(),
+      marks_awarded: marksAwarded,
+      deductions,
+      teacher_correction_note: teacherNote,
+      constructive_correction: String(raw.constructive_correction || '').trim(),
+      mistake_details: deductions.join('; '),
+      marking_points: markingPoints,
+      overlap_capped: overlapCapped,
+      focused_agent: true,
+      rubric_engine: p.hasStructured,
+      verdicts: raw.verdicts
+    });
+  }
+
   return results;
 }
 
@@ -1146,69 +1455,107 @@ export async function evaluateBookletAtomically(
   // so every subpart on the same sheet—and repeated scans of the same image—sees identical text.
   const uniquePageIndices = Array.from(new Set(tasks.map(t => t.input.canonicalPageIndex)));
   const transcriptsByPage = new Map<number, string>();
-  if (uniquePageIndices.length > 0) {
-    console.log(`[AtomicBookletEvaluator] Extracting canonical transcript for ${uniquePageIndices.length} page(s)...`);
-    await runWithConcurrencyLimit(uniquePageIndices, 4, async (pIdx) => {
-      const tr = await getOrExtractPageTranscript(canonicalImages[pIdx], callChatCompletion);
-      if (tr) transcriptsByPage.set(pIdx, tr);
-    });
-    tasks.forEach((t) => {
-      const tr = transcriptsByPage.get(t.input.canonicalPageIndex);
-      if (tr) t.input.pageTranscript = tr;
-    });
-  }
-
-  console.log(`[AtomicBookletEvaluator] Dispatched ${tasks.length} atomic subquestions across ${canonicalImages.length} canonical pages (concurrency 10)...`);
-  const t0 = Date.now();
-
-  // Wave 1: all non-FT subparts run first so FT subparts in Wave 2 receive real earlier answers.
-  const isFtTask = (t: TaskWithContext): boolean => {
-    if (!t.input.officialMarkScheme) return false;
-    const parsed = parseRubric(t.input.canonicalLabel, t.input.officialMarkScheme);
-    return parsed.criteria.some((c: RubricCriterion) =>
-      /\b(?:ft|follow\s*through|their)\b/i.test(`${c.code} ${c.text} ${c.guidance || ''}`)
-    );
-  };
-
-  const wave1Indexed = tasks.map((t, i) => ({ t, i })).filter((x) => !isFtTask(x.t));
-  const wave2Indexed = tasks.map((t, i) => ({ t, i })).filter((x) => isFtTask(x.t));
+  const isDedicatedWorker = Deno.env.get("ENABLE_FULL_WASM_TICKS") === "1";
+  const usePageBatchGrading =
+    Deno.env.get("ENABLE_PAGE_BATCH_GRADING") !== "0" &&
+    tasks.length >= 4 &&
+    uniquePageIndices.length >= 2;
+  const subpartConcurrency = parseInt(
+    Deno.env.get("SUBPART_CONCURRENCY") || (isDedicatedWorker ? "8" : "18"),
+    10
+  );
 
   const evaluatedSubparts: AtomicSubpartOutput[] = new Array(tasks.length);
-  const wave1Results = await runWithConcurrencyLimit(
-    wave1Indexed,
-    10,
-    async (x) => evaluateSubpartAtomically(x.t.input, callChatCompletion)
-  );
-  wave1Indexed.forEach((x, pos) => {
-    evaluatedSubparts[x.i] = wave1Results[pos];
-  });
+  const t0 = Date.now();
 
-  if (wave2Indexed.length > 0) {
-    const wave1ByQuestion = new Map<string, string[]>();
-    wave1Results.forEach((res) => {
-      const ans = String(res.student_answer_detected || '').trim();
-      if (!ans) return;
-      const list = wave1ByQuestion.get(res.question_number) || [];
-      list.push(`${res.part_label}: "${ans}" [${res.score}/${res.max_score}]`);
-      wave1ByQuestion.set(res.question_number, list);
+  if (usePageBatchGrading) {
+    // FAST PAGE-GROUPED GRADING: 1 vision call per page (sends each page image ONCE instead of 4-5x),
+    // cutting LLM calls & cost by ~65-70% while keeping deterministic TypeScript rubric scoring!
+    const tasksByPage = new Map<number, Array<{ taskIdx: number; input: AtomicSubpartInput }>>();
+    tasks.forEach((t, idx) => {
+      const pIdx = t.input.canonicalPageIndex;
+      if (!tasksByPage.has(pIdx)) tasksByPage.set(pIdx, []);
+      tasksByPage.get(pIdx)!.push({ taskIdx: idx, input: t.input });
     });
-    wave2Indexed.forEach((x) => {
-      const prevList = wave1ByQuestion.get(x.t.qNum);
-      if (prevList && prevList.length > 0) {
-        x.t.input.previousAnswerSnippet = prevList.join(' | ');
-      }
+
+    console.log(`[AtomicBookletEvaluator] Page-grouped grading: ${tasks.length} subparts batched into ${tasksByPage.size} page call(s)...`);
+    const pageGroups = Array.from(tasksByPage.entries());
+    await runWithConcurrencyLimit(pageGroups, isDedicatedWorker ? 6 : 12, async ([pIdx, pTasks]) => {
+      const pageResults = await evaluatePageSubpartsBatched(
+        canonicalImages[pIdx],
+        pTasks,
+        callChatCompletion
+      );
+      pageResults.forEach((out, taskIdx) => {
+        evaluatedSubparts[taskIdx] = out;
+      });
     });
-    const wave2Results = await runWithConcurrencyLimit(
-      wave2Indexed,
-      10,
+
+    console.log(`[AtomicBookletEvaluator] Completed all ${evaluatedSubparts.length} page-batched evaluations in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  } else {
+    if (uniquePageIndices.length > 0) {
+      console.log(`[AtomicBookletEvaluator] Extracting canonical transcript for ${uniquePageIndices.length} page(s)...`);
+      await runWithConcurrencyLimit(uniquePageIndices, isDedicatedWorker ? 6 : 12, async (pIdx) => {
+        const tr = await getOrExtractPageTranscript(canonicalImages[pIdx], callChatCompletion);
+        if (tr) transcriptsByPage.set(pIdx, tr);
+      });
+      const isLargeBooklet = !isDedicatedWorker && tasks.length > 20;
+      tasks.forEach((t) => {
+        const tr = transcriptsByPage.get(t.input.canonicalPageIndex);
+        if (tr) t.input.pageTranscript = tr;
+        if (isLargeBooklet) t.input.fastBookletMode = true;
+      });
+    }
+
+    console.log(`[AtomicBookletEvaluator] Dispatched ${tasks.length} atomic subquestions across ${canonicalImages.length} canonical pages (concurrency ${subpartConcurrency})...`);
+
+    const isFtTask = (t: TaskWithContext): boolean => {
+      if (!t.input.officialMarkScheme) return false;
+      const parsed = parseRubric(t.input.canonicalLabel, t.input.officialMarkScheme);
+      return parsed.criteria.some((c: RubricCriterion) =>
+        /\b(?:ft|follow\s*through|their)\b/i.test(`${c.code} ${c.text} ${c.guidance || ''}`)
+      );
+    };
+
+    const wave1Indexed = tasks.map((t, i) => ({ t, i })).filter((x) => !isFtTask(x.t));
+    const wave2Indexed = tasks.map((t, i) => ({ t, i })).filter((x) => isFtTask(x.t));
+
+    const wave1Results = await runWithConcurrencyLimit(
+      wave1Indexed,
+      subpartConcurrency,
       async (x) => evaluateSubpartAtomically(x.t.input, callChatCompletion)
     );
-    wave2Indexed.forEach((x, pos) => {
-      evaluatedSubparts[x.i] = wave2Results[pos];
+    wave1Indexed.forEach((x, pos) => {
+      evaluatedSubparts[x.i] = wave1Results[pos];
     });
-  }
 
-  console.log(`[AtomicBookletEvaluator] Completed all ${evaluatedSubparts.length} atomic evaluations in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    if (wave2Indexed.length > 0) {
+      const wave1ByQuestion = new Map<string, string[]>();
+      wave1Results.forEach((res) => {
+        const ans = String(res.student_answer_detected || '').trim();
+        if (!ans) return;
+        const list = wave1ByQuestion.get(res.question_number) || [];
+        list.push(`${res.part_label}: "${ans}" [${res.score}/${res.max_score}]`);
+        wave1ByQuestion.set(res.question_number, list);
+      });
+      wave2Indexed.forEach((x) => {
+        const prevList = wave1ByQuestion.get(x.t.qNum);
+        if (prevList && prevList.length > 0) {
+          x.t.input.previousAnswerSnippet = prevList.join(' | ');
+        }
+      });
+      const wave2Results = await runWithConcurrencyLimit(
+        wave2Indexed,
+        subpartConcurrency,
+        async (x) => evaluateSubpartAtomically(x.t.input, callChatCompletion)
+      );
+      wave2Indexed.forEach((x, pos) => {
+        evaluatedSubparts[x.i] = wave2Results[pos];
+      });
+    }
+
+    console.log(`[AtomicBookletEvaluator] Completed all ${evaluatedSubparts.length} atomic evaluations in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  }
 
   // Group subparts by question and enforce deterministic caps
   const unattemptedSet = new Set<string>(
@@ -1366,6 +1713,39 @@ export function synthesizeBookletAnnotations(
     const maxBadgeY = 860;
     const minBadgeGap = pageSubs.length > 10 ? Math.max(22, Math.floor(800 / pageSubs.length)) : 28;
     let prevBadgeY = 0;
+    // Track all placed inline_tick coordinates on this page to prevent overlap
+    const placedTicksOnPage: Array<{ x: number; y: number }> = [];
+    const resolveNonCollidingTick = (rawX: number, rawY: number): { x: number; y: number } => {
+      let x = Math.min(Math.max(Math.round(rawX), 120), 785);
+      const y = Math.min(Math.max(Math.round(rawY), 30), 860);
+      const collides = (cx: number, cy: number) =>
+        placedTicksOnPage.some((t) => Math.abs(t.x - cx) < 26 && Math.abs(t.y - cy) < 22);
+
+      if (collides(x, y)) {
+        // Prefer stepping right along the same line; if near right margin, step left
+        let found = false;
+        for (let step = 1; step <= 8; step++) {
+          const rightX = x + step * 26;
+          if (rightX <= 785 && !collides(rightX, y)) {
+            x = rightX;
+            found = true;
+            break;
+          }
+          const leftX = x - step * 26;
+          if (leftX >= 120 && !collides(leftX, y)) {
+            x = leftX;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          x = Math.min(x + 26, 785);
+        }
+      }
+      placedTicksOnPage.push({ x, y });
+      return { x, y };
+    };
+
     pageSubs.forEach((sp) => {
       let yMid = Math.min(Math.max(sp.line_y, 35), maxBadgeY);
       if (prevBadgeY > 0 && yMid < prevBadgeY + minBadgeGap) {
@@ -1387,23 +1767,119 @@ export function synthesizeBookletAnnotations(
         page_index: pIdx
       });
 
-      // 2. Inline ticks for earned marking points
-      // Spread ticks neatly to the left of the margin badge (x <= 785) so multi-mark ticks never pile on top of each other
+      // 2. Inline ticks placed at each earned marking point's exact handwritten line
       const earnedCount = Math.min(Math.max(0, sp.score), sp.max_score);
-      const tickStep = earnedCount > 6 ? 24 : 28;
-      const tickStartX = Math.max(460, 785 - Math.max(0, earnedCount - 1) * tickStep);
-      for (let k = 0; k < earnedCount; k++) {
-        const tickY = Math.max(yMid - 10, 25);
-        const tickX = Math.min(tickStartX + k * tickStep, 785);
-        annotations.push({
-          type: 'inline_tick',
-          text: '✓',
-          comment: sp.marks_awarded?.[k] || `Part ${sp.part_label} mark ${k + 1} earned`,
-          box_2d: [Math.max(tickY - 14, 25), tickX, Math.min(tickY + 14, 875), Math.min(tickX + 22, 810)],
-          question_number: sp.question_number,
-          subpart_label: sp.part_label,
-          page_index: pIdx
-        });
+      if (earnedCount > 0) {
+        interface TickTarget {
+          x: number | null;
+          y: number | null;
+          comment: string;
+        }
+        const tickTargets: TickTarget[] = [];
+
+        // Priority 1: Dedicated coordinate-grid localized ticks (highest spatial precision)
+        const gridLocalized = Array.isArray((sp as any).localized_ticks)
+          ? (sp as any).localized_ticks
+          : [];
+        if (gridLocalized.length > 0) {
+          for (const lt of gridLocalized) {
+            if (tickTargets.length >= earnedCount) break;
+            const lx = normalizeCoord0To1000(lt?.x);
+            const ly = normalizeCoord0To1000(lt?.y);
+            if (lx !== null && ly !== null) {
+              tickTargets.push({
+                x: lx,
+                y: ly,
+                comment: String(lt?.comment || `Part ${sp.part_label} mark earned`)
+              });
+            }
+          }
+        }
+
+        // Priority 2: Per-criterion marking_points coordinates from grading pass
+        const earnedPoints = tickTargets.length < earnedCount && Array.isArray(sp.marking_points)
+          ? sp.marking_points.filter((mp) => mp && mp.is_earned)
+          : [];
+
+        // If there are already >= earnedCount distinct earned marking_points (e.g. [3] + M1 + B1),
+        // take 1 tick per distinct marking_point first so each working line gets its own tick!
+        const hasOnePointPerMark = earnedPoints.length >= earnedCount;
+        for (const mp of earnedPoints) {
+          if (tickTargets.length >= earnedCount) break;
+          let ptX = normalizeCoord0To1000(mp.evidence_x);
+          let ptY = normalizeCoord0To1000(mp.evidence_y);
+          if ((ptX === null || ptY === null) && Array.isArray(mp.box_2d) && mp.box_2d.length === 4) {
+            const [by1, bx1, by2, bx2] = mp.box_2d;
+            const nbY1 = normalizeCoord0To1000(by1);
+            const nbX1 = normalizeCoord0To1000(bx1);
+            const nbY2 = normalizeCoord0To1000(by2);
+            const nbX2 = normalizeCoord0To1000(bx2);
+            if (nbY1 !== null && nbX1 !== null && nbY2 !== null && nbX2 !== null) {
+              ptY = Math.round((nbY1 + nbY2) / 2);
+              ptX = (nbX2 - nbX1) > 60 ? nbX2 : nbX1;
+            }
+          }
+          const codePrefix = mp.mark_code && mp.mark_code !== '✓' ? `[${mp.mark_code}] ` : '';
+          const phraseSuffix = mp.student_phrase ? ` — "${mp.student_phrase}"` : '';
+          const baseComment = `${codePrefix}${mp.criterion || `Part ${sp.part_label} mark earned`}${phraseSuffix}`.trim();
+
+          const subTicks = Array.isArray(mp.tick_points) ? mp.tick_points : [];
+          const weight = hasOnePointPerMark ? 1 : Math.max(1, Number(mp.mark_value) || 1);
+          if (subTicks.length > 0 && !hasOnePointPerMark) {
+            for (let w = 0; w < weight && tickTargets.length < earnedCount; w++) {
+              const tp = subTicks[w];
+              const tx = tp ? normalizeCoord0To1000(tp.x) : ptX;
+              const ty = tp ? normalizeCoord0To1000(tp.y) : ptY;
+              const labelComment = tp?.label
+                ? `${codePrefix}${tp.label}${phraseSuffix}`.trim()
+                : baseComment;
+              tickTargets.push({ x: tx, y: ty, comment: labelComment });
+            }
+          } else {
+            for (let w = 0; w < weight && tickTargets.length < earnedCount; w++) {
+              tickTargets.push({ x: ptX, y: ptY, comment: baseComment });
+            }
+          }
+        }
+
+        // Pad if earnedCount exceeds structured marking_points (e.g. legacy or unstructured fallback)
+        while (tickTargets.length < earnedCount) {
+          const idx = tickTargets.length;
+          tickTargets.push({
+            x: null,
+            y: null,
+            comment: sp.marks_awarded?.[idx] || `Part ${sp.part_label} mark ${idx + 1} earned`
+          });
+        }
+
+        const fallbackCount = tickTargets.filter((t) => t.x === null || t.y === null).length;
+        const tickStep = fallbackCount > 6 ? 24 : 28;
+        const tickStartX = Math.max(460, 785 - Math.max(0, fallbackCount - 1) * tickStep);
+        let fallbackIdx = 0;
+
+        for (const target of tickTargets) {
+          let desiredX: number;
+          let desiredY: number;
+          if (target.x !== null && target.y !== null) {
+            desiredX = target.x;
+            desiredY = target.y;
+          } else {
+            desiredX = Math.min(tickStartX + fallbackIdx * tickStep, 785);
+            desiredY = Math.max(yMid - 10, 30);
+            fallbackIdx++;
+          }
+
+          const { x: tickX, y: tickY } = resolveNonCollidingTick(desiredX, desiredY);
+          annotations.push({
+            type: 'inline_tick',
+            text: '✓',
+            comment: target.comment,
+            box_2d: [Math.max(tickY - 14, 25), tickX, Math.min(tickY + 14, 875), Math.min(tickX + 22, 807)],
+            question_number: sp.question_number,
+            subpart_label: sp.part_label,
+            page_index: pIdx
+          });
+        }
       }
 
       // 3. Teacher correction note if marks were lost
