@@ -333,16 +333,87 @@ async function editImageWithSunburst(
 // When the CAIMEX_API_KEY secret is set, all OpenAI-compatible chat calls route through
 // the Caimex gateway with CAIMEX_MODEL — the existing OPENAI_API_KEY secret is untouched,
 // and removing the CAIMEX_* secrets restores the original OpenAI behavior exactly.
-function providerConfig(): { baseUrl: string; apiKey: string; model?: string } {
-  const caimexKey = Deno.env.get("CAIMEX_API_KEY");
-  if (caimexKey) {
+// Dynamic platform-wide AI model/provider config (editable live from Admin Console via platform_settings)
+interface DynamicAiConfig {
+  provider?: "caimex" | "openai";
+  model?: string;
+  base_url?: string;
+}
+let cachedDynamicAiConfig: DynamicAiConfig | null = null;
+let cachedDynamicAiConfigFetchedAt = 0;
+const DYNAMIC_AI_CONFIG_TTL_MS = 15_000;
+
+async function refreshDynamicAiConfig(): Promise<void> {
+  const now = Date.now();
+  if (now - cachedDynamicAiConfigFetchedAt < DYNAMIC_AI_CONFIG_TTL_MS) return;
+  cachedDynamicAiConfigFetchedAt = now;
+  const sbUrl = Deno.env.get("SUPABASE_URL");
+  const sbKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!sbUrl || !sbKey) return;
+  try {
+    const resp = await fetch(
+      `${sbUrl}/rest/v1/platform_settings?key=eq.ai_marking_config&select=value&limit=1`,
+      {
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+        },
+      }
+    );
+    if (resp.ok) {
+      const rows = await resp.json();
+      const val = Array.isArray(rows) ? rows[0]?.value : null;
+      if (val && typeof val === "object") {
+        cachedDynamicAiConfig = {
+          provider: val.provider === "openai" ? "openai" : val.provider === "caimex" ? "caimex" : undefined,
+          model: typeof val.model === "string" && val.model.trim() ? val.model.trim() : undefined,
+          base_url: typeof val.base_url === "string" && val.base_url.trim() ? val.base_url.trim() : undefined,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn("[PlatformSettings] Failed to refresh ai_marking_config (keeping cached/env):", err);
+  }
+}
+
+function providerConfig(): { baseUrl: string; apiKey: string; model?: string; provider: "caimex" | "openai" } {
+  const dyn = cachedDynamicAiConfig;
+  const caimexKey = Deno.env.get("CAIMEX_API_KEY") || "";
+  const openaiKey = Deno.env.get("OPENAI_API_KEY") || "";
+
+  // 1. Honor live Admin Console selection from platform_settings first
+  if (dyn?.provider === "openai" && openaiKey) {
     return {
-      baseUrl: Deno.env.get("CAIMEX_BASE_URL") || "https://caimex.econetai.co.zw:2052/v1",
-      apiKey: caimexKey,
-      model: Deno.env.get("CAIMEX_MODEL") || undefined,
+      provider: "openai",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: openaiKey,
+      model: dyn.model || "gpt-6-luna",
     };
   }
-  return { baseUrl: "https://api.openai.com/v1", apiKey: "" };
+  if (dyn?.provider === "caimex" && caimexKey) {
+    return {
+      provider: "caimex",
+      baseUrl: dyn.base_url || Deno.env.get("CAIMEX_BASE_URL") || "https://caimex.econetai.co.zw:2052/v1",
+      apiKey: caimexKey,
+      model: dyn.model || Deno.env.get("CAIMEX_MODEL") || undefined,
+    };
+  }
+
+  // 2. Fallback to environment variables
+  if (caimexKey) {
+    return {
+      provider: "caimex",
+      baseUrl: Deno.env.get("CAIMEX_BASE_URL") || "https://caimex.econetai.co.zw:2052/v1",
+      apiKey: caimexKey,
+      model: dyn?.model || Deno.env.get("CAIMEX_MODEL") || undefined,
+    };
+  }
+  return {
+    provider: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: openaiKey,
+    model: dyn?.model || undefined,
+  };
 }
 
 function remapModelForProvider(m: string): string {
@@ -428,10 +499,10 @@ async function executeChatCompletion(
   bodyPayload: any,
   costTracker?: TokenCostTracker
 ): Promise<{ ok: boolean; data: any; modelUsed: string; error?: string }> {
+  await refreshDynamicAiConfig();
   const provider = providerConfig();
-  // When the Caimex override is active, use the gateway's key/model; otherwise the
-  // passed-in OpenAI key and the original model candidates apply.
-  const effectiveApiKey = provider.model ? provider.apiKey : apiKey;
+  // Use the active provider's key when configured; otherwise fall back to passed-in key.
+  const effectiveApiKey = provider.apiKey || apiKey;
   let lastErr = "";
   for (const candidate of modelCandidates) {
     const m = remapModelForProvider(candidate);
